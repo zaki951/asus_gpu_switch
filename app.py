@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -25,6 +26,7 @@ from PyQt6.QtWidgets import (
 )
 
 from gpu_backend import (
+    EXIT_BLOCKED_BY_PROCS,
     SUPPORTED_LANGS,
     GpuStatus,
     detect_default_lang,
@@ -59,6 +61,19 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "power_on": "POWERED ON (dgpu_disable = 0)",
         "power_off": "POWERED OFF (dgpu_disable = 1)",
         "power_unknown": "ASUS interface not detected",
+        "boot_sched_tag": " • Eco at boot active",
+        "blocked_title": "NVIDIA GPU held by active session",
+        "blocked_body": (
+            "Your graphical session (e.g. gnome-shell or Vulkan/EGL apps) is holding /dev/nvidia* or DRM nodes, "
+            "so the NVIDIA kernel module cannot be unloaded live.\n\n"
+            "• Restart Session & Disable (No Reboot): closes all open windows immediately (save your work first!) "
+            "and returns to the login screen with the dGPU powered off.\n"
+            "• Disable on Next Boot: keeps your current session untouched and disables the dGPU automatically "
+            "before login on future boots (cleared automatically when you click Hard Enable)."
+        ),
+        "btn_restart_dm": "Restart Session & Disable",
+        "btn_sched_boot": "Disable on Next Boot",
+        "btn_cancel": "Cancel",
         "pci_absent": "Absent from PCI bus",
         "kmod_missing": "Missing for kernel {kernel} (driver update/reinstall required)",
         "kmod_loaded": "Loaded ({mods})",
@@ -96,6 +111,19 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "power_on": "ALLUMÉ (dgpu_disable = 0)",
         "power_off": "COUPÉ (dgpu_disable = 1)",
         "power_unknown": "Interface ASUS non détectée",
+        "boot_sched_tag": " • Coupure au démarrage active",
+        "blocked_title": "GPU NVIDIA retenu par la session active",
+        "blocked_body": (
+            "Votre session graphique (ex. gnome-shell ou des apps Vulkan/EGL) retient /dev/nvidia* ou les nœuds DRM : "
+            "le module noyau NVIDIA ne peut pas être déchargé à chaud.\n\n"
+            "• Redémarrer la session & Couper (sans reboot) : ferme immédiatement toutes les fenêtres ouvertes "
+            "(enregistrez votre travail avant !) et revient à l'écran de connexion avec le dGPU coupé.\n"
+            "• Couper au prochain démarrage : laisse votre session intacte et coupe automatiquement le dGPU "
+            "avant l'écran de connexion au démarrage (annulé automatiquement via Hard Enable)."
+        ),
+        "btn_restart_dm": "Redémarrer la session & Couper",
+        "btn_sched_boot": "Couper au prochain démarrage",
+        "btn_cancel": "Annuler",
         "pci_absent": "Absent du bus PCI",
         "kmod_missing": "Absent pour noyau {kernel} (mise à jour/réinstallation du pilote requise)",
         "kmod_loaded": "Chargé ({mods})",
@@ -390,12 +418,13 @@ class MainWindow(QMainWindow):
     def refresh_status(self) -> None:
         status: GpuStatus = get_status(lang=self.lang)
 
+        sched_suffix = self._tr("boot_sched_tag") if status.boot_disable_scheduled else ""
         if status.dgpu_disable == "0":
-            self.row_power.set_value(self._tr("power_on"), "ok")
+            self.row_power.set_value(self._tr("power_on") + sched_suffix, "ok")
         elif status.dgpu_disable == "1":
-            self.row_power.set_value(self._tr("power_off"), "off")
+            self.row_power.set_value(self._tr("power_off") + sched_suffix, "off")
         else:
-            self.row_power.set_value(self._tr("power_unknown"), "warn")
+            self.row_power.set_value(self._tr("power_unknown") + sched_suffix, "warn")
 
         if status.pci_names:
             short = status.pci_names[0]
@@ -439,7 +468,13 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             return
         self._set_busy(True)
-        label = "HARD ENABLE" if action == "enable" else "HARD DISABLE"
+        labels = {
+            "enable": "HARD ENABLE",
+            "disable": "HARD DISABLE",
+            "schedule-disable": "SCHEDULE BOOT DISABLE",
+            "disable-restart-dm": "HARD DISABLE (SESSION RESTART)",
+        }
+        label = labels.get(action, action.upper())
         self._append_log(f"\n=== {label} ===")
 
         self.worker = ActionWorker(action, lang=self.lang)
@@ -447,11 +482,33 @@ class MainWindow(QMainWindow):
         self.worker.finished_code.connect(self._on_action_finished)
         self.worker.start()
 
+    def _prompt_blocked_disable(self) -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(self._tr("blocked_title"))
+        box.setText(self._tr("blocked_body"))
+        restart_btn = box.addButton(
+            self._tr("btn_restart_dm"), QMessageBox.ButtonRole.DestructiveRole
+        )
+        sched_btn = box.addButton(
+            self._tr("btn_sched_boot"), QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton(self._tr("btn_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == restart_btn:
+            self._run_action("disable-restart-dm")
+        elif clicked == sched_btn:
+            self._run_action("schedule-disable")
+
     def _on_action_finished(self, code: int) -> None:
         self._set_busy(False)
         self.refresh_status()
         if code == 2:
             self._append_log(self._tr("exit_code_2"))
+        elif code == EXIT_BLOCKED_BY_PROCS:
+            self._prompt_blocked_disable()
 
 
 def main() -> int:

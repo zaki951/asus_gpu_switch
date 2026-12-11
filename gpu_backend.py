@@ -32,6 +32,29 @@ PCI_RESCAN_PATH = "/sys/bus/pci/rescan"
 NVIDIA_VENDOR_ID = "0x10de"
 NVIDIA_MODULES_UNLOAD_ORDER = ["nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia"]
 NVIDIA_MODULES_LOAD_ORDER = ["nvidia", "nvidia_modeset", "nvidia_uvm", "nvidia_drm"]
+NVIDIA_DAEMON_SERVICES = ("nvidia-powerd", "nvidia-persistenced")
+DISPLAY_MANAGER_CANDIDATES = (
+    "display-manager.service",
+    "gdm.service",
+    "gdm3.service",
+    "sddm.service",
+    "lightdm.service",
+)
+DISPLAY_SERVER_PROCS = {
+    "gnome-shell",
+    "Xorg",
+    "Xwayland",
+    "kwin_wayland",
+    "kwin_x11",
+    "sway",
+    "Hyprland",
+    "weston",
+    "mutter",
+    "plasmashell",
+}
+BOOT_DISABLE_SERVICE_NAME = "asus-dgpu-disable.service"
+BOOT_DISABLE_SERVICE_PATH = Path(f"/etc/systemd/system/{BOOT_DISABLE_SERVICE_NAME}")
+EXIT_BLOCKED_BY_PROCS = 3
 
 SAFE_ENV = {
     **os.environ,
@@ -74,12 +97,28 @@ MESSAGES: dict[str, dict[str, str]] = {
             "REFUSED: MUX is currently in dGPU-only mode (gpu_mux_mode=0). "
             "Firmware forbids disabling the dGPU in this mode."
         ),
-        "dis_step1": "1/4 Checking processes using /dev/nvidia*...",
+        "dis_step1": "1/4 Stopping NVIDIA daemons & checking processes using GPU nodes...",
+        "stopped_daemon": "    Stopped service: {svc}",
+        "restored_daemon": "    Restored service: {svc}",
+        "started_daemon": "    Started service: {svc}",
+        "cleared_boot_disable": "    Disabled boot-time Eco service ({svc}).",
         "dis_refused_procs": "REFUSED: processes are still using the NVIDIA GPU: {blockers}",
         "dis_hint_procs": (
-            "    Close these applications (or switch to 'sudo prime-select on-demand' and log out/in "
-            "if the display server holds the GPU) before disabling the dGPU."
+            "    Close these applications before disabling the dGPU."
         ),
+        "dis_hint_wayland": (
+            "    Your active graphical session (display server / Vulkan-EGL apps) is holding the NVIDIA GPU.\n"
+            "    Live module unloading is blocked until the display session restarts without the dGPU.\n"
+            "    Options: use '--action disable-restart-dm' (no reboot, closes open windows) or "
+            "'--action schedule-disable' (applies on next boot)."
+        ),
+        "sched_ok": "SUCCESS: Boot-time dGPU disable enabled ({svc}). The dGPU will be powered off before the login screen on next boot.",
+        "sched_err": "ERROR enabling boot-time dGPU disable ({svc}): {err}",
+        "unsched_ok": "SUCCESS: Boot-time dGPU disable cleared ({svc}).",
+        "unsched_noop": "Boot-time dGPU disable service ({svc}) is not active.",
+        "dm_not_found": "ERROR: No active systemd display-manager service found.",
+        "dm_restart_launch": "Scheduling detached graphical session restart & dGPU power-off (no reboot)...",
+        "dm_restart_err": "ERROR launching detached session restart: {err}",
         "dis_step2": "2/4 Unloading NVIDIA kernel modules...",
         "err_modprobe_unload": "ERROR: failed to unload {mod}: {err}",
         "dis_abort_safe": "    Aborting safely (GPU was not powered off).",
@@ -124,12 +163,28 @@ MESSAGES: dict[str, dict[str, str]] = {
             "REFUSÉ : le MUX est actuellement en mode dGPU-only (gpu_mux_mode=0). "
             "Le firmware interdit de couper le dGPU dans ce mode."
         ),
-        "dis_step1": "1/4 Vérification des processus utilisant /dev/nvidia*...",
+        "dis_step1": "1/4 Arrêt des démons NVIDIA et vérification des processus utilisant le GPU...",
+        "stopped_daemon": "    Service arrêté : {svc}",
+        "restored_daemon": "    Service relancé : {svc}",
+        "started_daemon": "    Service démarré : {svc}",
+        "cleared_boot_disable": "    Service Eco au démarrage désactivé ({svc}).",
         "dis_refused_procs": "REFUSÉ : des processus utilisent encore le GPU NVIDIA : {blockers}",
         "dis_hint_procs": (
-            "    Fermez ces applications (ou passez en 'sudo prime-select on-demand' puis rouvrez "
-            "la session si le serveur graphique tient le GPU) avant de couper le dGPU."
+            "    Fermez ces applications avant de couper le dGPU."
         ),
+        "dis_hint_wayland": (
+            "    Votre session graphique active (serveur d'affichage / apps Vulkan-EGL) retient le GPU NVIDIA.\n"
+            "    Le déchargement à chaud est impossible tant que la session graphique n'est pas redémarrée sans le dGPU.\n"
+            "    Options : utilisez '--action disable-restart-dm' (sans redémarrage, ferme les fenêtres ouvertes) "
+            "ou '--action schedule-disable' (actif au prochain démarrage)."
+        ),
+        "sched_ok": "SUCCÈS : coupure du dGPU au démarrage activée ({svc}). Le dGPU sera coupé avant l'écran de connexion au prochain démarrage.",
+        "sched_err": "ERREUR lors de l'activation du service au démarrage ({svc}) : {err}",
+        "unsched_ok": "SUCCÈS : coupure du dGPU au démarrage annulée ({svc}).",
+        "unsched_noop": "Le service de coupure au démarrage ({svc}) n'était pas activé.",
+        "dm_not_found": "ERREUR : aucun service display-manager systemd actif détecté.",
+        "dm_restart_launch": "Lancement du redémarrage de session détaché avec coupure du dGPU (sans reboot)...",
+        "dm_restart_err": "ERREUR lors du lancement du redémarrage détaché : {err}",
         "dis_step2": "2/4 Déchargement des modules noyau NVIDIA...",
         "err_modprobe_unload": "ERREUR : impossible de décharger {mod} : {err}",
         "dis_abort_safe": "    Abandon par sécurité (le GPU n'a pas été coupé).",
@@ -180,6 +235,7 @@ class GpuStatus:
     prime_mode: str | None
     nvidia_smi_ok: bool
     nvidia_smi_summary: str
+    boot_disable_scheduled: bool = False
 
 
 def _read_first_existing(paths: list[str]) -> tuple[str | None, str | None]:
@@ -296,6 +352,7 @@ def get_status(lang: str | None = None) -> GpuStatus:
     mod_avail = _is_nvidia_module_available()
     prime_mode = _get_prime_mode()
     smi_ok, smi_summary = _get_nvidia_smi_status(resolved_lang)
+    boot_scheduled = _is_boot_disable_scheduled()
 
     return GpuStatus(
         dgpu_disable=dgpu_disable,
@@ -310,6 +367,7 @@ def get_status(lang: str | None = None) -> GpuStatus:
         prime_mode=prime_mode,
         nvidia_smi_ok=smi_ok,
         nvidia_smi_summary=smi_summary,
+        boot_disable_scheduled=boot_scheduled,
     )
 
 
@@ -318,28 +376,154 @@ def _write_sysfs(path: str, value: str) -> None:
         fh.write(f"{value}\n")
 
 
-def _find_blocking_nvidia_pids() -> list[str]:
-    """Return human-readable PID/command strings for processes holding /dev/nvidia*."""
-    dev_nodes = sorted(glob.glob("/dev/nvidia*"))
+def _find_nvidia_drm_nodes() -> list[str]:
+    """Return /dev/dri/card* and /dev/dri/renderD* device nodes owned by NVIDIA (0x10de)."""
+    nodes: list[str] = []
+    for sys_drm in sorted(
+        [*glob.glob("/sys/class/drm/card[0-9]*"), *glob.glob("/sys/class/drm/renderD[0-9]*")]
+    ):
+        name = Path(sys_drm).name
+        if "-" in name:
+            continue
+        vendor_path = Path(sys_drm) / "device" / "vendor"
+        try:
+            vendor = vendor_path.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if vendor == NVIDIA_VENDOR_ID:
+            dev_node = f"/dev/dri/{name}"
+            if Path(dev_node).exists():
+                nodes.append(dev_node)
+    return nodes
+
+
+def _find_blocking_nvidia_pids() -> list[tuple[str, str]]:
+    """Return sorted (pid, comm) pairs for processes holding /dev/nvidia* or NVIDIA DRM nodes."""
+    dev_nodes = sorted(set(glob.glob("/dev/nvidia*") + _find_nvidia_drm_nodes()))
     if not dev_nodes:
         return []
     fuser_bin = _find_cmd("fuser")
     res = _run([fuser_bin, *dev_nodes], timeout=5)
     raw_pids = set()
-    for token in (res.stdout + " " + res.stderr).split():
+    for token in res.stdout.split():
         cleaned = token.rstrip("mMeEcCrRtT")
         if cleaned.isdigit():
             raw_pids.add(cleaned)
 
-    blockers: list[str] = []
+    blockers: list[tuple[str, str]] = []
     for pid in sorted(raw_pids, key=int):
+        if int(pid) == os.getpid():
+            continue
         comm = "?"
         try:
             comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
         except OSError:
             pass
-        blockers.append(f"{pid} ({comm})")
+        blockers.append((pid, comm))
     return blockers
+
+
+def _stop_nvidia_daemons(log: Callable[[str], None], lang: str) -> list[str]:
+    """Stop active NVIDIA systemd daemons before checking user processes."""
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    if not systemctl_bin:
+        return []
+    stopped: list[str] = []
+    for svc in NVIDIA_DAEMON_SERVICES:
+        active = _run([systemctl_bin, "is-active", "--quiet", svc], timeout=5)
+        if active.returncode == 0:
+            res = _run([systemctl_bin, "stop", svc], timeout=10)
+            if res.returncode == 0:
+                stopped.append(svc)
+                log(_msg(lang, "stopped_daemon", svc=svc))
+    if stopped:
+        for _ in range(10):
+            if not any(comm in NVIDIA_DAEMON_SERVICES for _, comm in _find_blocking_nvidia_pids()):
+                break
+            time.sleep(0.15)
+    return stopped
+
+
+def _restore_nvidia_daemons(services: list[str], log: Callable[[str], None], lang: str) -> None:
+    """Restart NVIDIA daemons that were stopped prior to an aborted disable."""
+    if not services:
+        return
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    if not systemctl_bin:
+        return
+    for svc in services:
+        res = _run([systemctl_bin, "start", svc], timeout=10)
+        if res.returncode == 0:
+            log(_msg(lang, "restored_daemon", svc=svc))
+
+
+def _is_boot_disable_scheduled() -> bool:
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    if not systemctl_bin:
+        return False
+    res = _run([systemctl_bin, "is-enabled", "--quiet", BOOT_DISABLE_SERVICE_NAME], timeout=5)
+    return res.returncode == 0
+
+
+def _build_boot_disable_unit() -> str:
+    backend_path = Path(__file__).resolve()
+    app_dir = backend_path.parent
+    python_bin = sys.executable or "/usr/bin/python3"
+    return (
+        "[Unit]\n"
+        "Description=ASUS ROG Hard Disable NVIDIA dGPU before Display Manager\n"
+        "After=systemd-udev-settle.service local-fs.target\n"
+        "Before=gpu-manager.service display-manager.service nvidia-powerd.service nvidia-persistenced.service\n"
+        f"RequiresMountsFor={app_dir}\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={python_bin} {backend_path} --action disable --lang en\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _install_and_enable_boot_disable() -> tuple[bool, str]:
+    systemctl_bin = _find_cmd("systemctl")
+    try:
+        BOOT_DISABLE_SERVICE_PATH.write_text(_build_boot_disable_unit(), encoding="utf-8")
+    except OSError as exc:
+        return False, str(exc)
+    reload_res = _run([systemctl_bin, "daemon-reload"], timeout=10)
+    if reload_res.returncode != 0:
+        return False, (reload_res.stderr or reload_res.stdout).strip()
+    en_res = _run([systemctl_bin, "enable", BOOT_DISABLE_SERVICE_NAME], timeout=10)
+    if en_res.returncode != 0:
+        return False, (en_res.stderr or en_res.stdout).strip()
+    return True, ""
+
+
+def _disable_boot_disable_service() -> bool:
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    changed = False
+    if systemctl_bin and _is_boot_disable_scheduled():
+        _run([systemctl_bin, "disable", BOOT_DISABLE_SERVICE_NAME], timeout=10)
+        changed = True
+    if BOOT_DISABLE_SERVICE_PATH.exists():
+        try:
+            BOOT_DISABLE_SERVICE_PATH.unlink()
+            changed = True
+        except OSError:
+            pass
+        if systemctl_bin:
+            _run([systemctl_bin, "daemon-reload"], timeout=10)
+    return changed
+
+
+def _detect_display_manager_service() -> str | None:
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    if not systemctl_bin:
+        return None
+    for unit in DISPLAY_MANAGER_CANDIDATES:
+        res = _run([systemctl_bin, "is-active", "--quiet", unit], timeout=5)
+        if res.returncode == 0:
+            return unit
+    return None
 
 
 def hard_enable(log: Callable[[str], None] = print, lang: str | None = None) -> int:
@@ -353,6 +537,9 @@ def hard_enable(log: Callable[[str], None] = print, lang: str | None = None) -> 
     if not dgpu_path:
         log(_msg(resolved_lang, "err_no_dgpu_sysfs_full"))
         return 1
+
+    if _disable_boot_disable_service():
+        log(_msg(resolved_lang, "cleared_boot_disable", svc=BOOT_DISABLE_SERVICE_NAME))
 
     log(_msg(resolved_lang, "en_step1", path=dgpu_path))
     try:
@@ -403,6 +590,13 @@ def hard_enable(log: Callable[[str], None] = print, lang: str | None = None) -> 
             log(_msg(resolved_lang, "loaded_mod", mod=mod))
 
     time.sleep(0.5)
+    systemctl_bin = shutil.which("systemctl", path=SAFE_ENV["PATH"])
+    if systemctl_bin:
+        en_check = _run([systemctl_bin, "is-enabled", "--quiet", "nvidia-powerd"], timeout=5)
+        if en_check.returncode == 0:
+            if _run([systemctl_bin, "start", "nvidia-powerd"], timeout=10).returncode == 0:
+                log(_msg(resolved_lang, "started_daemon", svc="nvidia-powerd"))
+
     log(_msg(resolved_lang, "en_step4"))
     smi_ok, smi_summary = _get_nvidia_smi_status(resolved_lang)
     if smi_ok:
@@ -434,14 +628,17 @@ def hard_disable(log: Callable[[str], None] = print, lang: str | None = None) ->
         return 1
 
     log(_msg(resolved_lang, "dis_step1"))
+    stopped_daemons = _stop_nvidia_daemons(log, resolved_lang)
     blockers = _find_blocking_nvidia_pids()
     if blockers:
-        log(_msg(resolved_lang, "dis_refused_procs", blockers=", ".join(blockers)))
-        log(_msg(resolved_lang, "dis_hint_procs"))
-        return 1
-
-    systemctl_bin = _find_cmd("systemctl")
-    _run([systemctl_bin, "stop", "nvidia-persistenced"], timeout=10)
+        blocker_text = ", ".join(f"{pid} ({comm})" for pid, comm in blockers)
+        log(_msg(resolved_lang, "dis_refused_procs", blockers=blocker_text))
+        if any(comm in DISPLAY_SERVER_PROCS for _, comm in blockers):
+            log(_msg(resolved_lang, "dis_hint_wayland"))
+        else:
+            log(_msg(resolved_lang, "dis_hint_procs"))
+        _restore_nvidia_daemons(stopped_daemons, log, resolved_lang)
+        return EXIT_BLOCKED_BY_PROCS
 
     log(_msg(resolved_lang, "dis_step2"))
     modprobe_bin = _find_cmd("modprobe")
@@ -453,6 +650,7 @@ def hard_disable(log: Callable[[str], None] = print, lang: str | None = None) ->
         if res.returncode != 0:
             log(_msg(resolved_lang, "err_modprobe_unload", mod=mod, err=res.stderr.strip()))
             log(_msg(resolved_lang, "dis_abort_safe"))
+            _restore_nvidia_daemons(stopped_daemons, log, resolved_lang)
             return 1
         log(_msg(resolved_lang, "unloaded_mod", mod=mod))
 
@@ -483,13 +681,138 @@ def hard_disable(log: Callable[[str], None] = print, lang: str | None = None) ->
     return 0
 
 
+def schedule_disable(log: Callable[[str], None] = print, lang: str | None = None) -> int:
+    """Install and enable boot-time systemd unit to hard-disable the dGPU before display-manager."""
+    resolved_lang = normalize_lang(lang)
+    if os.geteuid() != 0:
+        log(_msg(resolved_lang, "err_root"))
+        return 1
+
+    mux_val, _ = _read_first_existing(GPU_MUX_PATHS)
+    if mux_val == "0":
+        log(_msg(resolved_lang, "dis_refused_mux"))
+        return 1
+
+    _, dgpu_path = _read_first_existing(DGPU_DISABLE_PATHS)
+    if not dgpu_path:
+        log(_msg(resolved_lang, "err_no_dgpu_sysfs"))
+        return 1
+
+    ok, err = _install_and_enable_boot_disable()
+    if not ok:
+        log(_msg(resolved_lang, "sched_err", svc=BOOT_DISABLE_SERVICE_NAME, err=err))
+        return 1
+    log(_msg(resolved_lang, "sched_ok", svc=BOOT_DISABLE_SERVICE_NAME))
+    return 0
+
+
+def unschedule_disable(log: Callable[[str], None] = print, lang: str | None = None) -> int:
+    """Disable and remove the boot-time dGPU disable systemd unit."""
+    resolved_lang = normalize_lang(lang)
+    if os.geteuid() != 0:
+        log(_msg(resolved_lang, "err_root"))
+        return 1
+
+    if _disable_boot_disable_service():
+        log(_msg(resolved_lang, "unsched_ok", svc=BOOT_DISABLE_SERVICE_NAME))
+    else:
+        log(_msg(resolved_lang, "unsched_noop", svc=BOOT_DISABLE_SERVICE_NAME))
+    return 0
+
+
+def disable_restart_dm(log: Callable[[str], None] = print, lang: str | None = None) -> int:
+    """Launch a detached systemd unit to stop DM, hard-disable dGPU, and restart DM."""
+    resolved_lang = normalize_lang(lang)
+    if os.geteuid() != 0:
+        log(_msg(resolved_lang, "err_root"))
+        return 1
+
+    mux_val, _ = _read_first_existing(GPU_MUX_PATHS)
+    if mux_val == "0":
+        log(_msg(resolved_lang, "dis_refused_mux"))
+        return 1
+
+    _, dgpu_path = _read_first_existing(DGPU_DISABLE_PATHS)
+    if not dgpu_path:
+        log(_msg(resolved_lang, "err_no_dgpu_sysfs"))
+        return 1
+
+    dm_unit = _detect_display_manager_service()
+    if not dm_unit:
+        log(_msg(resolved_lang, "dm_not_found"))
+        return 1
+
+    ok, err = _install_and_enable_boot_disable()
+    if not ok:
+        log(_msg(resolved_lang, "sched_err", svc=BOOT_DISABLE_SERVICE_NAME, err=err))
+        return 1
+
+    systemd_run_bin = _find_cmd("systemd-run")
+    backend_path = Path(__file__).resolve()
+    python_bin = sys.executable or "/usr/bin/python3"
+    unit_name = f"asus-gpu-switch-restart-{int(time.time())}"
+    log(_msg(resolved_lang, "dm_restart_launch"))
+    res = _run(
+        [
+            systemd_run_bin,
+            f"--unit={unit_name}",
+            "--collect",
+            "--no-block",
+            python_bin,
+            str(backend_path),
+            "--action",
+            "_detached-disable-restart",
+            "--lang",
+            resolved_lang,
+        ],
+        timeout=10,
+    )
+    if res.returncode != 0:
+        err_txt = (res.stderr or res.stdout).strip()
+        log(_msg(resolved_lang, "dm_restart_err", err=err_txt))
+        return 1
+    return 0
+
+
+def _detached_disable_restart(log: Callable[[str], None] = print, lang: str | None = None) -> int:
+    """Internal detached worker: stop DM, wait for GPU release, hard-disable, and start DM."""
+    resolved_lang = normalize_lang(lang)
+    if os.geteuid() != 0:
+        log(_msg(resolved_lang, "err_root"))
+        return 1
+
+    dm_unit = _detect_display_manager_service() or "display-manager.service"
+    systemctl_bin = _find_cmd("systemctl")
+    time.sleep(0.5)
+    try:
+        _run([systemctl_bin, "stop", dm_unit], timeout=30)
+        for _ in range(20):
+            non_daemon = [
+                p for p in _find_blocking_nvidia_pids() if p[1] not in NVIDIA_DAEMON_SERVICES
+            ]
+            if not non_daemon:
+                break
+            time.sleep(0.5)
+        return hard_disable(log=log, lang=resolved_lang)
+    finally:
+        _run([systemctl_bin, "start", dm_unit], timeout=30)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="ASUS ROG Hard GPU Switch backend")
     parser.add_argument(
         "--action",
-        choices=["status", "enable", "disable"],
+        choices=[
+            "status",
+            "enable",
+            "disable",
+            "schedule-disable",
+            "unschedule-disable",
+            "disable-restart-dm",
+            "_detached-disable-restart",
+        ],
         default="status",
-        help="Action to execute (status, enable, disable)",
+        help="Action to execute",
     )
     parser.add_argument(
         "--lang",
@@ -507,6 +830,14 @@ def main() -> int:
         return hard_enable(lang=lang)
     if args.action == "disable":
         return hard_disable(lang=lang)
+    if args.action == "schedule-disable":
+        return schedule_disable(lang=lang)
+    if args.action == "unschedule-disable":
+        return unschedule_disable(lang=lang)
+    if args.action == "disable-restart-dm":
+        return disable_restart_dm(lang=lang)
+    if args.action == "_detached-disable-restart":
+        return _detached_disable_restart(lang=lang)
     return 1
 
 

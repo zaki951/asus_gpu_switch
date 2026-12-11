@@ -33,6 +33,9 @@ You can also use the backend CLI directly:
 python3 gpu_backend.py --action status --lang en
 sudo python3 gpu_backend.py --action enable --lang en
 sudo python3 gpu_backend.py --action disable --lang en
+sudo python3 gpu_backend.py --action disable-restart-dm --lang en
+sudo python3 gpu_backend.py --action schedule-disable --lang en
+sudo python3 gpu_backend.py --action unschedule-disable --lang en
 ```
 
 ### Optional: Install Desktop Launcher
@@ -56,10 +59,11 @@ sed "s|/path/to/asus_gpu_switch|$PWD|g" asus-gpu-switch.desktop > ~/.local/share
   * *Exception*: If you want your **entire desktop session** to run exclusively on the dGPU (`prime-select nvidia`), a logout/login is required; switching the hardware MUX (`gpu_mux_mode`) requires a full reboot.
 
 * **Hard Disable without rebooting**:
-  1. Safely refuses if any process is still using `/dev/nvidia*` (to avoid system freezes).
+  1. Stops `nvidia-powerd` and `nvidia-persistenced`, then checks if user processes still hold `/dev/nvidia*` or NVIDIA `/dev/dri/*` nodes (to avoid system freezes).
   2. Unloads the NVIDIA kernel modules (`modprobe -r`).
   3. Cleanly removes the NVIDIA PCI functions (`/sys/bus/pci/devices/<bdf>/remove`).
   4. Writes `1` to `dgpu_disable` to cut power to the dGPU.
-  * *Exception*: Not possible when `gpu_mux_mode = 0` (dGPU-only mode) or when the active display session is running on the NVIDIA GPU (`prime-select nvidia`).
+  * *Wayland / GNOME note*: When booted with the dGPU active in Hybrid mode (`on-demand`), `gnome-shell` and Vulkan/EGL apps (GTK4, browsers) attach to the NVIDIA GPU at startup and prevent live module unloading. The UI offers **Restart Session & Disable** (no reboot, closes open windows and returns to the login screen with the dGPU powered off) or **Disable on Next Boot** (`asus-dgpu-disable.service` cuts the dGPU before `display-manager` starts, and is cleared automatically when you run **Hard Enable**).
+  * *Exception*: Not possible when `gpu_mux_mode = 0` (dGPU-only mode).
 
 ---
