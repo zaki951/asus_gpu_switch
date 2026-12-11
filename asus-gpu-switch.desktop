@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ASUS ROG Hard GPU Switch
+Comment=Hard Enable / Hard Disable NVIDIA dGPU via ASUS ACPI/EC
+Comment[fr]=Activer / Couper matériellement le dGPU NVIDIA via ASUS ACPI/EC
+Exec=/path/to/asus_gpu_switch/run.sh
+Icon=video-display
+Terminal=false
+Categories=System;Settings;HardwareSettings;
